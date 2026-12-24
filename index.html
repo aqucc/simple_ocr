@@ -1,7 +1,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-oIpkbOo/KW15kzVaXszInyd1AWx48LQO1RCebB+gFzM=' https://cdn.jsdelivr.net 'wasm-unsafe-eval'; style-src 'sha256-ACmGp7lAQhz1vbV0yo/D6t/Zjttv7/oVlAqSqui8MpA='; img-src 'self' blob: data:; connect-src 'self' https://cdn.jsdelivr.net data:; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-+Zt0f2CvNazhyAcSlbX5lZPaT+7uCxNl53f3ZgJpyRc=' https://cdn.jsdelivr.net 'wasm-unsafe-eval'; style-src 'sha256-ACmGp7lAQhz1vbV0yo/D6t/Zjttv7/oVlAqSqui8MpA='; img-src 'self' blob: data:; connect-src 'self' https://cdn.jsdelivr.net data:; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <title>ラベルOCR</title>
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#1a1d24" media="(prefers-color-scheme: dark)">
@@ -965,6 +965,66 @@ details.acc .hint{ margin-top:0; }
     return ortScriptPromise;
   }
 
+  // ---------------- QR / barcode (ZXing, pure JS, UMD global "ZXing") ----------------
+  const ZXING_URL = "https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js";
+  let zxingScriptPromise = null;
+  function loadZXing() {
+    if (window.ZXing) return Promise.resolve(window.ZXing);
+    if (zxingScriptPromise) return zxingScriptPromise;
+    zxingScriptPromise = new Promise((res, rej) => {
+      const s = document.createElement("script");
+      s.src = ZXING_URL; s.async = true;
+      s.onload = () => { window.ZXing ? res(window.ZXing) : rej(new Error("コードリーダーの初期化に失敗しました")); };
+      s.onerror = () => { zxingScriptPromise = null; rej(new Error("コードリーダーの読み込みに失敗しました")); };
+      document.head.appendChild(s);
+    });
+    return zxingScriptPromise;
+  }
+  const CODE_LABELS = {
+    QR_CODE: "QRコード", DATA_MATRIX: "Data Matrix", AZTEC: "Aztec", PDF_417: "PDF417",
+    EAN_13: "EAN-13", EAN_8: "EAN-8", UPC_A: "UPC-A", UPC_E: "UPC-E",
+    CODE_128: "Code 128", CODE_39: "Code 39", CODE_93: "Code 93", CODABAR: "Codabar", ITF: "ITF"
+  };
+  // Decode one QR/barcode from the source bitmap. Draw to a (capped) canvas and
+  // run ZXing with TRY_HARDER and no format restriction => it tries QR + every
+  // 1D barcode + Data Matrix / Aztec / PDF417. Returns { text, format, label }
+  // or null when nothing is found. ZXing is pure JS (no wasm), loaded from
+  // jsdelivr like Vue — no new CSP directive needed.
+  async function scanCode(bitmap, onStatus) {
+    if (onStatus) onStatus("コードリーダーを読み込み中…", 0.2);
+    const ZX = await loadZXing();
+    if (onStatus) onStatus("コードを解析中…", 0.6);
+    const maxSide = 1600;
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    const ctx = c.getContext("2d");
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    // Build the luminance source directly from pixels: ZXing's BrowserMultiFormatReader
+    // measures a <canvas> via naturalWidth (0 for a canvas), so we skip its DOM path.
+    const data = ctx.getImageData(0, 0, w, h).data;   // RGBA
+    const lum = new Uint8ClampedArray(w * h);
+    for (let i = 0, j = 0; j < lum.length; i += 4, j++) {
+      lum[j] = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;   // ~0.299R+0.587G+0.114B
+    }
+    const bmp = new ZX.BinaryBitmap(new ZX.HybridBinarizer(new ZX.RGBLuminanceSource(lum, w, h)));
+    const hints = new Map();
+    hints.set(ZX.DecodeHintType.TRY_HARDER, true);
+    const reader = new ZX.MultiFormatReader();
+    reader.setHints(hints);   // no POSSIBLE_FORMATS => tries QR + every 1D + Data Matrix / Aztec / PDF417
+    try {
+      const r = reader.decode(bmp, hints);
+      const fname = ZX.BarcodeFormat[r.getBarcodeFormat()] || "CODE";
+      return { text: r.getText(), format: fname, label: CODE_LABELS[fname] || fname };
+    } catch (e) {
+      const nm = (e && (e.name || (e.constructor && e.constructor.name))) || "";
+      if (nm === "NotFoundException" || (ZX.NotFoundException && e instanceof ZX.NotFoundException)) return null;
+      throw e;
+    }
+  }
+
   // onnxruntime-web env is configured exactly once, the first time any model
   // is loaded (det or either rec model share the same wasm runtime).
   let ortEnvSet = false;
@@ -1474,6 +1534,7 @@ details.acc .hint{ margin-top:0; }
       const wordFilterOn = ref(loadWordFilterPref());
       const ocrConf = ref(null);
       const engineUsed = ref("");           // display label, e.g. "PaddleOCR (PP-OCRv4)"
+      const isCodeResult = ref(false);      // true when the result came from a QR/barcode scan
       const progress = ref(0);
       const progStatus = ref("");
       const cropRect = ref({ x: 0.1, y: 0.35, w: 0.8, h: 0.3 });
@@ -1590,7 +1651,7 @@ details.acc .hint{ margin-top:0; }
         stage.value = "processing";
         progress.value = 0.05; progStatus.value = "画像を準備中…";
         ocrText.value = ""; ocrRawText.value = ""; ocrFilteredText.value = "";
-        ocrConf.value = null; engineUsed.value = "";
+        ocrConf.value = null; engineUsed.value = ""; isCodeResult.value = false;
         wordFilterOn.value = loadWordFilterPref();
         const mode = ocrMode.value;
         try {
@@ -1613,6 +1674,34 @@ details.acc .hint{ margin-top:0; }
         } catch (e) {
           console.warn("OCR failed:", e);
           captureErr.value = "文字認識に失敗しました。通信環境をご確認のうえ、もう一度お試しください: "
+            + (e && e.message ? e.message : e);
+          stage.value = currentBitmap ? "crop" : "input";
+        }
+      }
+
+      // QR / barcode scan over the whole image (ZXing). The decoded text becomes
+      // the result just like OCR text, so it saves to the list the same way.
+      async function runCodeScan() {
+        captureErr.value = "";
+        stage.value = "processing";
+        progress.value = 0.05; progStatus.value = "画像を準備中…";
+        ocrText.value = ""; ocrRawText.value = ""; ocrFilteredText.value = "";
+        ocrConf.value = null; engineUsed.value = ""; isCodeResult.value = false;
+        try {
+          const found = await scanCode(currentBitmap, setStatus);
+          if (!found) {
+            captureErr.value = "QRコード／バーコードが見つかりませんでした。コード全体が大きく・はっきり写るように撮り直してお試しください。";
+            stage.value = currentBitmap ? "crop" : "input";
+            return;
+          }
+          isCodeResult.value = true;
+          engineUsed.value = "ZXing (" + found.label + ")";
+          ocrConf.value = null;
+          ocrRawText.value = found.text; ocrFilteredText.value = found.text; ocrText.value = found.text;
+          stage.value = "result";
+        } catch (e) {
+          console.warn("code scan failed:", e);
+          captureErr.value = "コード読み取りに失敗しました。通信環境をご確認のうえ、もう一度お試しください: "
             + (e && e.message ? e.message : e);
           stage.value = currentBitmap ? "crop" : "input";
         }
@@ -1782,7 +1871,7 @@ details.acc .hint{ margin-top:0; }
       function resetOcrState() {
         stage.value = "input";
         previewUrl.value = ""; ocrText.value = ""; ocrRawText.value = ""; ocrFilteredText.value = "";
-        ocrConf.value = null; engineUsed.value = ""; captureErr.value = "";
+        ocrConf.value = null; engineUsed.value = ""; captureErr.value = ""; isCodeResult.value = false;
         progress.value = 0; progStatus.value = ""; currentBitmap = null;
       }
       // キャンセル: 認識機能を抜けて開いた場所へ戻る。撮影由来は撮影入力へ
@@ -1984,24 +2073,31 @@ details.acc .hint{ margin-top:0; }
               h("button", { class: "btn sec", onClick: cancelOcr }, "キャンセル"),
               h("button", { class: "btn", onClick: () => runOcr(true) }, "指定範囲読取"),
               h("button", { class: "btn line", onClick: () => runOcr(false) }, "全体読取")
+            ]),
+            // QR / バーコードは文字ではないので別ボタン。画像全体から1つ検出する。
+            h("div", { class: "btn-row", style: { marginTop: "10px" } }, [
+              h("button", { class: "btn line", onClick: runCodeScan }, "QR・バーコード読取")
             ])
           ])
         ]);
       }
 
       function renderResult() {
+        const code = isCodeResult.value;
         const engineName = engineUsed.value || "PaddleOCR";
         const overwrite = !!ocrTargetRec.value;
+        const titleBase = code ? "コード読み取り結果" : "認識結果";
         return h("div", { class: "ocrscreen" }, [
           captureErr.value ? h("div", { class: "err" }, captureErr.value) : null,
           h("div", { class: "card resultcard" }, [
-            h("h2", { class: "sec" }, overwrite ? "認識結果 — 上書き / 新規で保存" : "認識結果 — 保存しますか？"),
+            h("h2", { class: "sec" }, overwrite ? titleBase + " — 上書き / 新規で保存" : titleBase + " — 保存しますか？"),
             h("img", { class: "preview compact", src: previewUrl.value, alt: "撮影した画像" }),
             h("div", { class: "engine" }, [
               "エンジン: ", h("b", {}, engineName),
               ocrConf.value != null ? "　信頼度 " + ocrConf.value + "%" : ""
             ]),
-            h("div", { class: "wfrow" }, [
+            // 単語フィルタは文字認識だけ。コード結果では出さない。
+            code ? null : h("div", { class: "wfrow" }, [
               h("span", { class: "wflabel" }, "単語フィルタ"),
               h("button", {
                 class: "wftoggle" + (wordFilterOn.value ? " on" : ""),

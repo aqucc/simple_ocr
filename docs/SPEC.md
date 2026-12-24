@@ -46,7 +46,9 @@
 | 英数字(型番向け) × 全体 | PaddleOCR PP-OCRv4（DBNet 文字検出 → 認識） |
 | 日本語+英数字 × 範囲指定 | PaddleOCR PP-OCRv3 japan（認識モデル、rec のみ） |
 | 日本語+英数字 × 全体 | PaddleOCR（DBNet 文字検出 → PP-OCRv3 japan 認識） |
+| QR・バーコード | ZXing（`@zxing/library`、純JS。画像全体から1つデコード） |
 
+- **QR・バーコード読取**は文字認識とは別経路。切り抜き画面の下段ボタンで、画像全体を最長1600pxへ縮小したキャンバスから輝度を作り（`RGBLuminanceSource`→`HybridBinarizer`→`BinaryBitmap`）、`MultiFormatReader`（`TRY_HARDER`・formats 無指定＝QR＋全1D＋Data Matrix/Aztec/PDF417）で1つデコードする。※ZXing の `BrowserMultiFormatReader.decode(canvas)` は `<canvas>` を `naturalWidth` で測って 0 になるため、低レベルの輝度ソースを直接構築して回避している。結果は認識テキストと同じ扱い（保存・編集可。コードでは単語フィルタ非表示）。ZXing は純JS（WASM 不使用）で、初回利用時のみ jsdelivr から `<script>` で遅延ロード（既存の `script-src cdn.jsdelivr.net` で許可済み。新たな CSP ディレクティブ不要）。
 - **範囲指定（切り抜き）経路**は「人間の範囲指定＝文字検出」とみなし、検出モデル（DBNet）を省いて認識モデルのみを実行。範囲内が複数行なら水平射影プロファイルで行分割して1行ずつ認識。
 - **「全体を読み取る」経路**は、まず DBNet で各テキスト行の枠を求め、各枠を切り出して同じ認識パイプラインへ通し、読み順（上→下、行内は左→右）に連結。検出0件のときは画像全体を1つの切り抜きとして扱うフォールバックあり。
 - 認識セッションはモードごとにキャッシュし、モード切替時に非アクティブなモードの認識モデルを解放（iPhone のメモリ対策）。検出モデルは両モードで共有。
@@ -190,6 +192,7 @@ node tools/update_csp_hash.mjs
 | PP-OCRv3 japan 認識モデル（自己ホスト） | PaddleOCR（Apache-2.0） | `models/japan_rec.onnx`（10,093,083 bytes ≈ 10.0MB）。出所: npm `multilingual-purejs-ocr@1.0.1` の `japan_PP-OCRv3_rec_infer.onnx`（md5 `defd7772…`） |
 | japan 辞書（自己ホスト） | PaddleOCR（Apache-2.0） | `models/japan_dict.txt`（4,399字、17,332 bytes）。出所: `raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/dict/japan_dict.txt` |
 | word-list（単語フィルタ辞書、遅延ロード） | 4.1.0 | `https://cdn.jsdelivr.net/npm/word-list@4.1.0/words.txt`（274,136語、生 約2.68MB / gzip 約697KB） |
+| @zxing/library（QR・バーコード、純JS・UMD global `ZXing`、遅延ロード） | 0.21.3 | `https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js`（約336KB） |
 
 - Vue はランタイム限定ビルド（テンプレートコンパイラ＝`new Function` は CSP 抵触のため不使用）。UI は `h()` の render 関数のみ。
 - **japan モデルの検証**: 統合前に onnxruntime（Python）でロードし、`型番 KX-1234` / `東京都千代田区1-2-3` / `定格 100V 50Hz 1.5A` / `とりせつ ABC-123` / `製造番号` などを合成レンダリングして推論・デコードを確認。出力次元 `C = 4401 = 辞書4,399字＋末尾スペース1＋blank1` を確認済み（CTC デコードは中国語 rec と同じ「index 0=blank、1..N=文字リスト、文字リスト=辞書行＋末尾スペース」規則）。入力高さは48固定。
@@ -213,8 +216,9 @@ Playwright + Chromium（プリインストール）で以下を確認する。**
 8. **単語フィルタ（デコイ認証マーク）**: 丸囲み「R」・角囲み「検」・三角記号・`MODEL: KX-1234AB` / `S/N 5X-98765` / `MADE` / `JAPAN` を描いた画像を英数字経路に流し、`KX-1234AB` / `98765` / `MADE` / `JAPAN` が残り、単独1文字トークンが残らず、ガーベジ数≤2。
 9. **単語レベル分割**: 広い間隔の `MADE     IN     JAPAN` 行を含む画像で、同じ出力行に `MADE` と `JAPAN` が含まれる（`IN` は認識揺れで欠けても許容）。
 10. **バーコード隣接数字**: 縦縞40本のバーコード風ブロック直下の EAN 風 `4 901234 567894` で、`901234` / `567894` / 単独 `4`（EAN例外）が含まれ、ガーベジ数≤2（縞からトークンが残らない）。
+11. **QR・バーコード（ZXing）**: ページ内で QR（ZXing writer）と EAN-13（95モジュールを手描画。ZXing の writer は QR のみ対応のため）を生成して注入し、「QR・バーコード読取」で `HELLO-OCR-12345` / `4901234567894` が復号され、エンジン表示が `ZXing (QRコード)` / `ZXing (EAN-13)`、CSP 違反ゼロ。
 
-> 補足: サンドボックスの通信ポリシーで `cdn.jsdelivr.net` が遮断されるため、検証時のみ jsdelivr へのリクエストを傍受し、`registry.npmjs.org` から取得した同一バージョンの npm パッケージ（`tools/.cdncache/`、Git 追跡対象外）で応答する。実ブラウザは jsdelivr から直接取得し、アプリ自体は改変しない。
+> 補足: サンドボックスの通信ポリシーで `cdn.jsdelivr.net` が遮断されるため、検証時のみ jsdelivr へのリクエストを傍受し、`registry.npmjs.org` から取得した同一バージョンの npm パッケージ（`tools/.cdncache/`、Git 追跡対象外）で応答する。実ブラウザは jsdelivr から直接取得し、アプリ自体は改変しない。Chromium の実行ファイルは `chromium-<バージョン>/chrome-linux{,64}/chrome` を自動解決（イメージ更新で版・レイアウトが変わるため）。
 
 ## 既知の制限
 

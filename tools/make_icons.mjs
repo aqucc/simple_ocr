@@ -5,7 +5,7 @@
 // Outputs icons/icon-192.png, icons/icon-512.png, icons/apple-touch-icon.png.
 
 import { execSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,7 +15,24 @@ const iconsDir = join(repoRoot, "icons");
 mkdirSync(iconsDir, { recursive: true });
 
 const globalRoot = execSync("npm root -g").toString().trim();
-const chromeBin = "/opt/pw-browsers/chromium-1194/chrome-linux/chrome";
+// Resolve Chromium (its version dir / layout changes between container images).
+function findChrome() {
+  const base = process.env.PLAYWRIGHT_BROWSERS_PATH || "/opt/pw-browsers";
+  const hits = [];
+  try {
+    for (const d of readdirSync(base)) {
+      const m = /^chromium-(\d+)$/.exec(d);
+      if (!m) continue;
+      for (const sub of ["chrome-linux64", "chrome-linux"]) {
+        const p = join(base, d, sub, "chrome");
+        if (existsSync(p)) hits.push({ v: +m[1], p });
+      }
+    }
+  } catch (e) { /* ignore */ }
+  hits.sort((a, b) => a.v - b.v);
+  return hits.length ? hits[hits.length - 1].p : "/opt/pw-browsers/chromium-1243/chrome-linux64/chrome";
+}
+const chromeBin = findChrome();
 
 // Full-bleed accent background (so iOS/Android masks look clean) with a white
 // "label" card + a few text bars + OCR wordmark. viewBox 512, scaled per size.

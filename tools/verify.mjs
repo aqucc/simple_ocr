@@ -29,13 +29,31 @@ const cacheDir = join(here, ".cdncache");
 
 const require = createRequire(import.meta.url);
 const globalRoot = execSync("npm root -g").toString().trim();
-const chromeBin = "/opt/pw-browsers/chromium-1194/chrome-linux/chrome";
+// Resolve the preinstalled Chromium binary — its version dir (chromium-NNNN)
+// and layout (chrome-linux64 vs chrome-linux) change between container images.
+function findChrome() {
+  const base = process.env.PLAYWRIGHT_BROWSERS_PATH || "/opt/pw-browsers";
+  const hits = [];
+  try {
+    for (const d of readdirSync(base)) {
+      const m = /^chromium-(\d+)$/.exec(d);
+      if (!m) continue;
+      for (const sub of ["chrome-linux64", "chrome-linux"]) {
+        const p = join(base, d, sub, "chrome");
+        if (existsSync(p)) hits.push({ v: +m[1], p });
+      }
+    }
+  } catch (e) { /* ignore */ }
+  hits.sort((a, b) => a.v - b.v);
+  return hits.length ? hits[hits.length - 1].p : "/opt/pw-browsers/chromium-1243/chrome-linux64/chrome";
+}
+const chromeBin = findChrome();
 
 // ---- pinned assets (must match index.html) ----
 // Tesseract has been retired; the only OCR engine is onnxruntime-web + PaddleOCR
 // (shared DBNet detector + PP-OCRv4 ch rec on jsdelivr, plus a self-hosted japan
 // PP-OCRv3 rec model served same-origin from models/).
-const VER = { vue: "3.4.38", ort: "1.19.2", models: "1.4.2", wordlist: "4.1.0" };
+const VER = { vue: "3.4.38", ort: "1.19.2", models: "1.4.2", wordlist: "4.1.0", zxing: "0.21.3" };
 const CACHE_FILES = {
   "vue.runtime.global.prod.js": join(cacheDir, "vue", "vue.runtime.global.prod.js"),
   // onnxruntime-web (wasm-only build + its wasm/glue)
@@ -49,7 +67,9 @@ const CACHE_FILES = {
   "ch_PP-OCRv4_rec_infer.onnx": join(cacheDir, "ocr-models", "ch_PP-OCRv4_rec_infer.onnx"),
   "ppocr_keys_v1.txt": join(cacheDir, "ocr-models", "ppocr_keys_v1.txt"),
   // English wordlist for the 単語フィルタ (word filter) dictionary check
-  "words.txt": join(cacheDir, "word-list", "words.txt")
+  "words.txt": join(cacheDir, "word-list", "words.txt"),
+  // @zxing/library UMD (QR / barcode decode + encode), pure JS, global "ZXing"
+  "index.min.js": join(cacheDir, "zxing", "index.min.js")
 };
 
 function log(...a) { console.log(...a); }
@@ -100,11 +120,13 @@ function ensureCache() {
   grab("ort", `https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-${VER.ort}.tgz`);
   grab("models", `https://registry.npmjs.org/@gutenye/ocr-models/-/ocr-models-${VER.models}.tgz`);
   grab("wordlist", `https://registry.npmjs.org/word-list/-/word-list-${VER.wordlist}.tgz`);
+  grab("zxing", `https://registry.npmjs.org/@zxing/library/-/library-${VER.zxing}.tgz`);
 
   mkdirSync(join(cacheDir, "vue"), { recursive: true });
   mkdirSync(join(cacheDir, "onnxruntime-web"), { recursive: true });
   mkdirSync(join(cacheDir, "ocr-models"), { recursive: true });
   mkdirSync(join(cacheDir, "word-list"), { recursive: true });
+  mkdirSync(join(cacheDir, "zxing"), { recursive: true });
   copyFileSync(join(tmp, "vue", "package", "dist", "vue.runtime.global.prod.js"), CACHE_FILES["vue.runtime.global.prod.js"]);
   for (const f of ["ort.wasm.min.js", "ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm", "ort-wasm-simd-threaded.jsep.mjs", "ort-wasm-simd-threaded.jsep.wasm"]) {
     copyFileSync(join(tmp, "ort", "package", "dist", f), CACHE_FILES[f]);
@@ -113,6 +135,7 @@ function ensureCache() {
   copyFileSync(join(tmp, "models", "package", "assets", "ch_PP-OCRv4_rec_infer.onnx"), CACHE_FILES["ch_PP-OCRv4_rec_infer.onnx"]);
   copyFileSync(join(tmp, "models", "package", "assets", "ppocr_keys_v1.txt"), CACHE_FILES["ppocr_keys_v1.txt"]);
   copyFileSync(join(tmp, "wordlist", "package", "words.txt"), CACHE_FILES["words.txt"]);
+  copyFileSync(join(tmp, "zxing", "package", "umd", "index.min.js"), CACHE_FILES["index.min.js"]);
   log("CDN cache built.");
 }
 
@@ -1524,6 +1547,85 @@ async function main() {
   if (cspDeskew.length) { cspViolations.push(...cspDeskew); return fail("securitypolicyviolation events fired during deskew OCR."); }
 
   await page.getByText("キャンセル", { exact: true }).click();
+
+  // ---- QR / barcode (ZXing) round-trip ----
+  // Encode a code in-page with ZXing's writer, draw it to a canvas, feed the PNG
+  // into the capture flow, then the app's QR・バーコード読取 decodes it. ZXing is
+  // pure JS loaded from jsdelivr (intercepted → local cache), like Vue.
+  async function makeCodeImage(text, format) {
+    return await page.evaluate(async ({ text, format }) => {
+      // EAN-13: ZXing's writer only encodes QR (its 1D writers are disabled), so
+      // build the 95-module EAN-13 pattern by hand. The decoder reads all formats.
+      if (format === "EAN_13") {
+        const L = ["0001101","0011001","0010011","0111101","0100011","0110001","0101111","0111011","0110111","0001011"];
+        const G = ["0100111","0110011","0011011","0100001","0011101","0111001","0000101","0010001","0001001","0010111"];
+        const R = ["1110010","1100110","1101100","1000010","1011100","1001110","1010000","1000100","1001000","1110100"];
+        const PAR = ["LLLLLL","LLGLGG","LLGGLG","LLGGGL","LGLLGG","LGGLLG","LGGGLL","LGLGLG","LGLGGL","LGGLGL"];
+        const d = text.split("").map(Number);
+        let bits = "101";
+        const pat = PAR[d[0]];
+        for (let i = 1; i <= 6; i++) bits += (pat[i - 1] === "L" ? L : G)[d[i]];
+        bits += "01010";
+        for (let i = 7; i <= 12; i++) bits += R[d[i]];
+        bits += "101";
+        const mod = 3, barH = 170, quiet = 30;
+        const c = document.createElement("canvas");
+        c.width = quiet * 2 + bits.length * mod; c.height = barH + quiet * 2;
+        const ctx = c.getContext("2d");
+        ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height); ctx.fillStyle = "#000";
+        for (let i = 0; i < bits.length; i++) if (bits[i] === "1") ctx.fillRect(quiet + i * mod, quiet, mod, barH);
+        return c.toDataURL("image/png");
+      }
+      if (!window.ZXing) {
+        await new Promise((res, rej) => {
+          const s = document.createElement("script");
+          s.src = "https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js";
+          s.onload = res; s.onerror = () => rej(new Error("zxing load failed"));
+          document.head.appendChild(s);
+        });
+      }
+      const ZX = window.ZXing;
+      const matrix = new ZX.MultiFormatWriter().encode(text, ZX.BarcodeFormat[format], 360, 360, new Map());
+      const mw = matrix.getWidth(), mh = matrix.getHeight(), pad = 24;
+      const c = document.createElement("canvas");
+      c.width = mw + pad * 2; c.height = mh + pad * 2;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.fillStyle = "#000";
+      for (let y = 0; y < mh; y++) for (let x = 0; x < mw; x++) if (matrix.get(x, y)) ctx.fillRect(pad + x, pad + y, 1, 1);
+      return c.toDataURL("image/png");
+    }, { text, format });
+  }
+  async function scanCodeCase(label, text, format, enginePattern) {
+    await page.getByText("撮影", { exact: true }).click();
+    await page.waitForSelector(".card", { timeout: 8000 });
+    const url = await makeCodeImage(text, format);
+    await injectDataUrlFile(url, label + ".png");
+    await page.waitForSelector(".crop-stage", { timeout: 10000 });
+    await page.getByText("QR・バーコード読取", { exact: true }).click();
+    try {
+      await page.waitForFunction((t) => {
+        const ta = document.querySelector("textarea");
+        return ta && ta.value.indexOf(t) >= 0;
+      }, text, { timeout: 60000 });
+    } catch (e) {
+      const st = await page.evaluate(() => {
+        const ta = document.querySelector("textarea"); const err = document.querySelector(".err");
+        return "textarea=" + (ta ? JSON.stringify(ta.value) : "(none)") + " err=" + (err ? err.textContent : "(none)");
+      });
+      return fail(label + " code scan did not yield the expected text \"" + text + "\". " + st);
+    }
+    const eng = await page.evaluate(() => { const e = document.querySelector(".engine b"); return e ? e.textContent : ""; });
+    if (!/ZXing/.test(eng) || !enginePattern.test(eng)) return fail(label + " engine label wrong: " + JSON.stringify(eng));
+    if (cspViolations.length) return fail("CSP violation(s) during " + label + " code scan.");
+    const cspC = await page.evaluate(() => window.__csp || []);
+    if (cspC.length) { cspViolations.push(...cspC); return fail("securitypolicyviolation during " + label + " code scan."); }
+    log("Step 19 (" + label + "): ZXing decoded \"" + text + "\" (engine: " + eng + ").");
+    await page.getByText("キャンセル", { exact: true }).click();   // result -> capture
+    await page.waitForSelector(".card", { timeout: 8000 });
+  }
+  await scanCodeCase("qr", "HELLO-OCR-12345", "QR_CODE", /QR/);
+  await scanCodeCase("ean13", "4901234567894", "EAN_13", /EAN-13/);
 
   if (errors.length) return fail("JS errors were collected during the run.");
   if (cspViolations.length) return fail("CSP violations were collected during the run.");
