@@ -53,7 +53,7 @@ const chromeBin = findChrome();
 // Tesseract has been retired; the only OCR engine is onnxruntime-web + PaddleOCR
 // (shared DBNet detector + PP-OCRv4 ch rec on jsdelivr, plus a self-hosted japan
 // PP-OCRv3 rec model served same-origin from models/).
-const VER = { vue: "3.4.38", ort: "1.19.2", models: "1.4.2", wordlist: "4.1.0", zxing: "0.21.3" };
+const VER = { vue: "3.4.38", ort: "1.19.2", models: "1.4.2", wordlist: "4.1.0", zxing: "0.21.3", tess: "5.1.1", tcore: "5.1.1" };
 const CACHE_FILES = {
   "vue.runtime.global.prod.js": join(cacheDir, "vue", "vue.runtime.global.prod.js"),
   // onnxruntime-web (wasm-only build + its wasm/glue)
@@ -69,7 +69,15 @@ const CACHE_FILES = {
   // English wordlist for the 単語フィルタ (word filter) dictionary check
   "words.txt": join(cacheDir, "word-list", "words.txt"),
   // @zxing/library UMD (QR / barcode decode + encode), pure JS, global "ZXing"
-  "index.min.js": join(cacheDir, "zxing", "index.min.js")
+  "index.min.js": join(cacheDir, "zxing", "index.min.js"),
+  // Tesseract.js (縦書きモード, jpn_vert) + its wasm core variants. The jpn_vert
+  // traineddata itself is self-hosted under models/ (served by the local server).
+  "tesseract.min.js": join(cacheDir, "tesseract.js", "tesseract.min.js"),
+  "worker.min.js": join(cacheDir, "tesseract.js", "worker.min.js"),
+  "tesseract-core-simd-lstm.wasm.js": join(cacheDir, "tesseract.js-core", "tesseract-core-simd-lstm.wasm.js"),
+  "tesseract-core-lstm.wasm.js": join(cacheDir, "tesseract.js-core", "tesseract-core-lstm.wasm.js"),
+  "tesseract-core-simd.wasm.js": join(cacheDir, "tesseract.js-core", "tesseract-core-simd.wasm.js"),
+  "tesseract-core.wasm.js": join(cacheDir, "tesseract.js-core", "tesseract-core.wasm.js")
 };
 
 function log(...a) { console.log(...a); }
@@ -121,6 +129,8 @@ function ensureCache() {
   grab("models", `https://registry.npmjs.org/@gutenye/ocr-models/-/ocr-models-${VER.models}.tgz`);
   grab("wordlist", `https://registry.npmjs.org/word-list/-/word-list-${VER.wordlist}.tgz`);
   grab("zxing", `https://registry.npmjs.org/@zxing/library/-/library-${VER.zxing}.tgz`);
+  grab("tess", `https://registry.npmjs.org/tesseract.js/-/tesseract.js-${VER.tess}.tgz`);
+  grab("tcore", `https://registry.npmjs.org/tesseract.js-core/-/tesseract.js-core-${VER.tcore}.tgz`);
 
   mkdirSync(join(cacheDir, "vue"), { recursive: true });
   mkdirSync(join(cacheDir, "onnxruntime-web"), { recursive: true });
@@ -136,6 +146,12 @@ function ensureCache() {
   copyFileSync(join(tmp, "models", "package", "assets", "ppocr_keys_v1.txt"), CACHE_FILES["ppocr_keys_v1.txt"]);
   copyFileSync(join(tmp, "wordlist", "package", "words.txt"), CACHE_FILES["words.txt"]);
   copyFileSync(join(tmp, "zxing", "package", "umd", "index.min.js"), CACHE_FILES["index.min.js"]);
+  mkdirSync(join(cacheDir, "tesseract.js"), { recursive: true });
+  mkdirSync(join(cacheDir, "tesseract.js-core"), { recursive: true });
+  for (const f of ["tesseract.min.js", "worker.min.js"]) copyFileSync(join(tmp, "tess", "package", "dist", f), CACHE_FILES[f]);
+  for (const f of ["tesseract-core-simd-lstm.wasm.js", "tesseract-core-lstm.wasm.js", "tesseract-core-simd.wasm.js", "tesseract-core.wasm.js"]) {
+    copyFileSync(join(tmp, "tcore", "package", f), CACHE_FILES[f]);
+  }
   log("CDN cache built.");
 }
 
@@ -244,6 +260,20 @@ async function main() {
   // Expand the crop rect to (almost) the whole photo via the corner handles.
   async function expandCropToFull() {
     await page.waitForSelector(".crop-stage", { timeout: 15000 });
+    // A preceding SE2 gate restores the desktop viewport; the app re-lays out
+    // the stage from its (async) resize handler. Measuring before that settles
+    // drags to stale coordinates (seen as x=0.24 w=0.51 on newer Chromium), so
+    // wait until the stage box is identical across two animation frames.
+    await page.waitForTimeout(100);
+    await page.waitForFunction(() => new Promise((res) => {
+      const s = document.querySelector(".crop-stage");
+      if (!s) return res(false);
+      const a = s.getBoundingClientRect();
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        const b = s.getBoundingClientRect();
+        res(b.width > 0 && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height);
+      }));
+    }), null, { timeout: 5000 });
     const stage = await (await page.$(".crop-stage")).boundingBox();
     await dragHandle(".crop-handle.nw", stage.x + 3, stage.y + 3);
     await dragHandle(".crop-handle.se", stage.x + stage.width - 3, stage.y + stage.height - 3);
@@ -1626,6 +1656,94 @@ async function main() {
   }
   await scanCodeCase("qr", "HELLO-OCR-12345", "QR_CODE", /QR/);
   await scanCodeCase("ean13", "4901234567894", "EAN_13", /EAN-13/);
+
+  // ---- 縦書きモード (Tesseract jpn_vert) ----
+  // Render vertical Japanese (columns right-to-left, IPAGothic), pick 縦書き on
+  // the crop screen, and read it both ways: 全体読取 (PSM 3) on a 3-column
+  // image, and 指定範囲読取 (PSM 5) on a 2-column block placed inside the
+  // default crop rect (x .1–.9, y .35–.65) so no handle drag is needed.
+  async function makeVerticalImage(cols, W, H, top, size) {
+    return await page.evaluate(({ cols, W, H, top, size, font }) => {
+      const c = document.createElement("canvas"); c.width = W; c.height = H;
+      const x = c.getContext("2d");
+      x.fillStyle = "#fff"; x.fillRect(0, 0, W, H); x.fillStyle = "#111";
+      x.font = size + "px " + font; x.textAlign = "center"; x.textBaseline = "top";
+      const step = Math.round(size * 1.15), colW = Math.round(size * 1.8);
+      const right = W / 2 + (colW * cols.length) / 2;
+      cols.forEach((col, ci) => {
+        const cx = right - colW * ci - colW / 2;
+        [...col].forEach((ch, i) => x.fillText(ch, cx, top + i * step));
+      });
+      return c.toDataURL("image/png");
+    }, { cols, W, H, top, size, font: "\"" + cjkFamily + "\"" });
+  }
+  async function vertCase(label, cols, img, useCrop) {
+    await page.getByText("撮影", { exact: true }).click();
+    await page.waitForSelector(".card", { timeout: 8000 });
+    await injectDataUrlFile(img, label + ".png");
+    await page.waitForSelector(".crop-stage", { timeout: 10000 });
+    await page.getByText("縦書き", { exact: true }).click();
+    await page.waitForFunction(() => {
+      const b = [...document.querySelectorAll(".segctl button")].find((el) => el.textContent === "縦書き");
+      return !!b && b.classList.contains("on");
+    }, null, { timeout: 5000 });
+    await page.getByText(useCrop ? "指定範囲読取" : "全体読取", { exact: true }).click();
+    try {
+      await page.waitForSelector("textarea", { timeout: 120000 });
+    } catch (e) {
+      const err = await page.evaluate(() => { const e = document.querySelector(".err"); return e ? e.textContent : "(none)"; });
+      return fail("縦書き " + label + ": no result screen. err=" + err);
+    }
+    const r = await page.evaluate(() => ({
+      text: document.querySelector("textarea").value,
+      eng: (document.querySelector(".engine b") || {}).textContent || ""
+    }));
+    log("縦書き " + label + " recognized (" + r.eng + "): " + JSON.stringify(r.text));
+    if (!/jpn_vert/.test(r.eng)) return fail("縦書き " + label + ": engine label wrong: " + JSON.stringify(r.eng));
+    const lines = r.text.split("\n").map((l) => l.replace(/\s+/g, ""));
+    // every column must come back as its own line, in right-to-left order
+    let at = -1;
+    for (const col of cols) {
+      const i = lines.findIndex((l, k) => k > at && l.includes(col));
+      if (i < 0) return fail("縦書き " + label + ": column \"" + col + "\" missing or out of order in " + JSON.stringify(r.text));
+      at = i;
+    }
+    if (cspViolations.length) return fail("CSP violation(s) during 縦書き " + label + ".");
+    const cspV = await page.evaluate(() => window.__csp || []);
+    if (cspV.length) { cspViolations.push(...cspV); return fail("securitypolicyviolation during 縦書き " + label + "."); }
+    log("Step 20 (" + label + "): 縦書き columns read in right-to-left order via " + r.eng + ".");
+    await page.getByText("キャンセル", { exact: true }).click();
+    await page.waitForSelector(".card", { timeout: 8000 });
+    return true;
+  }
+  {
+    const fullCols = ["東京都千代田区", "取扱説明書", "製造番号"];
+    if (await vertCase("full", fullCols, await makeVerticalImage(fullCols, 520, 560, 40, 44), false) !== true) return;
+    const cropCols = ["定格電圧", "日本製"];
+    // H=900 → default crop band y 315..585; 4 chars × 46px ≈ 184px starting at 340.
+    if (await vertCase("crop", cropCols, await makeVerticalImage(cropCols, 640, 900, 340, 40), true) !== true) return;
+    if (unmappedCdn.some((p) => /traineddata/i.test(p))) return fail("縦書き fetched traineddata from jsdelivr (must be self-hosted models/): " + unmappedCdn.join(", "));
+  }
+  // The crop-screen control strip (英数字/日本語/縦書き + 矩形/台形補正) must stay one row on SE2.
+  {
+    const vp = page.viewportSize();
+    await page.setViewportSize({ width: 375, height: 667 });
+    await page.getByText("撮影", { exact: true }).click();
+    await page.waitForSelector(".card", { timeout: 8000 });
+    await injectDataUrlFile(await makeVerticalImage(["日本製"], 400, 300, 60, 40), "strip.png");
+    await page.waitForSelector(".crop-stage", { timeout: 10000 });
+    const strip = await page.evaluate(() => {
+      const bs = [...document.querySelectorAll(".cropctl .segctl button")];
+      const tops = new Set(bs.map((b) => Math.round(b.getBoundingClientRect().top)));
+      const ctl = document.querySelector(".cropctl");
+      return { n: bs.length, rows: tops.size, over: ctl.scrollWidth - ctl.clientWidth };
+    });
+    if (strip.n !== 5 || strip.rows !== 1 || strip.over > 0) return fail("SE2 crop control strip not a single row: " + JSON.stringify(strip));
+    log("Step 20c: SE2 crop control strip (5 buttons incl. 縦書き) fits on one row.");
+    await page.getByText("キャンセル", { exact: true }).click();
+    await page.waitForSelector(".card", { timeout: 8000 });
+    if (vp) await page.setViewportSize(vp);
+  }
 
   if (errors.length) return fail("JS errors were collected during the run.");
   if (cspViolations.length) return fail("CSP violations were collected during the run.");

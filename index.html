@@ -1,7 +1,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-+Zt0f2CvNazhyAcSlbX5lZPaT+7uCxNl53f3ZgJpyRc=' https://cdn.jsdelivr.net 'wasm-unsafe-eval'; style-src 'sha256-ACmGp7lAQhz1vbV0yo/D6t/Zjttv7/oVlAqSqui8MpA='; img-src 'self' blob: data:; connect-src 'self' https://cdn.jsdelivr.net data:; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-xQ7Y/RoiDF/3wnTOFTa2PCT0oLTXZPbEKkkdtWd69VI=' https://cdn.jsdelivr.net 'wasm-unsafe-eval'; style-src 'sha256-yRN0vDVOXdrPrE5nCLakWcI+0szxh7tAendylctTMHE='; img-src 'self' blob: data:; connect-src 'self' https://cdn.jsdelivr.net data:; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <title>ラベルOCR</title>
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#1a1d24" media="(prefers-color-scheme: dark)">
@@ -112,6 +112,8 @@ h2.sec{ font-size:14px; color:var(--muted); margin:2px 2px 10px; font-weight:700
    mode (英数字/日本語) on the left, crop shape (矩形/台形) on the right. */
 .cropctl{ display:flex; gap:10px; align-items:center; justify-content:space-between;
   flex-wrap:wrap; margin:0 0 10px; }
+/* 5 buttons (英数字/日本語/縦書き + 矩形/台形補正) must stay on one row on SE2. */
+.cropctl .segctl button{ padding:0 10px; }
 /* Recognition screens fill the viewport so they never need to scroll: the card
    is a flex column and its textarea (result) absorbs the slack. */
 .ocrscreen{ display:flex; flex-direction:column; height:100%; }
@@ -966,6 +968,90 @@ details.acc .hint{ margin-top:0; }
   }
 
   // ---------------- QR / barcode (ZXing, pure JS, UMD global "ZXing") ----------------
+  // ---------------- 縦書きモード: Tesseract.js (jpn_vert) ----------------
+  // PaddleOCR's recognizers are horizontal-only, so vertical Japanese goes to
+  // Tesseract with the dedicated jpn_vert model. Tesseract.js + its wasm core
+  // load lazily from jsdelivr (script-src / blob worker / 'wasm-unsafe-eval' are
+  // already allowed); the traineddata (~2MB gz) is self-hosted under models/.
+  // Tuned on rendered vertical text: PSM 5 (one uniform vertical block) for a
+  // cropped region, PSM 3 (auto layout) for the whole image — both return the
+  // columns right-to-left as lines. PSM 6 (horizontal block) is useless here.
+  const TESS = {
+    script: "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js",
+    workerPath: "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js",
+    corePath: "https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1"
+  };
+  const VERT_LANG = "jpn_vert";
+  const VERT_LABEL = "Tesseract (jpn_vert · 縦書き)";
+  let tessScriptPromise = null, tessWorker = null, tessWorkerLoading = null;
+  let tessProgressCb = null;   // the worker's logger is fixed at creation; route through this
+  function loadTesseract() {
+    if (window.Tesseract) return Promise.resolve(window.Tesseract);
+    if (tessScriptPromise) return tessScriptPromise;
+    tessScriptPromise = new Promise((res, rej) => {
+      const s = document.createElement("script");
+      s.src = TESS.script; s.async = true;
+      s.onload = () => { window.Tesseract ? res(window.Tesseract) : rej(new Error("縦書きエンジンの初期化に失敗しました")); };
+      s.onerror = () => { tessScriptPromise = null; rej(new Error("縦書きエンジンの読み込みに失敗しました")); };
+      document.head.appendChild(s);
+    });
+    return tessScriptPromise;
+  }
+  async function getVertWorker(onStatus) {
+    if (tessWorker) return tessWorker;
+    if (tessWorkerLoading) return tessWorkerLoading;
+    tessWorkerLoading = (async () => {
+      if (onStatus) onStatus("縦書きエンジンを読み込み中…", 0.15);
+      const T = await loadTesseract();
+      if (onStatus) onStatus("縦書きモデルを読み込み中…（初回のみ 約2MB）", 0.3);
+      // langPath is resolved against the page so it works under a project
+      // subpath (GitHub Pages: /simple_ocr/models).
+      const langPath = new URL("models", document.baseURI).href.replace(/\/$/, "");
+      const w = await T.createWorker(VERT_LANG, 1 /* OEM.LSTM_ONLY */, {
+        workerPath: TESS.workerPath, corePath: TESS.corePath, langPath,
+        logger: (m) => { if (tessProgressCb && m && m.status === "recognizing text") tessProgressCb(m.progress || 0); }
+      });
+      tessWorker = w;
+      return w;
+    })();
+    try { return await tessWorkerLoading; } finally { tessWorkerLoading = null; }
+  }
+  // Free the Tesseract worker (wasm heap + model) when leaving 縦書きモード —
+  // iPhone memory is tight alongside the PaddleOCR sessions.
+  function releaseVertWorker() {
+    const w = tessWorker; tessWorker = null;
+    if (w) w.terminate().catch(() => {});
+  }
+  // Size for Tesseract: upscale small crops gently (to a ~800px long side, at
+  // most 2x) and cap big images. Over-enlarging hurts: on a 40px-glyph crop,
+  // 1-1.5x read 「定格電圧」 correctly while 3x misread 電→雷.
+  function prepVertCanvas(src, isCrop) {
+    const { w, h } = dims(src);
+    const long = Math.max(w, h);
+    const scale = isCrop ? Math.min(2, Math.max(1, 800 / long)) : Math.min(1, 2400 / long);
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(w * scale)); c.height = Math.max(1, Math.round(h * scale));
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(src, 0, 0, c.width, c.height);
+    return c;
+  }
+  // Tesseract's CJK output can carry spaces between ideographs; drop those
+  // (spaces next to ASCII words are kept).
+  const VERT_CJK_SPACE_RE = new RegExp("([" + CJK_RANGES + "\\u3000-\\u303F\\uFF01-\\uFF60])[ \\t]+(?=[" + CJK_RANGES + "\\u3000-\\u303F\\uFF01-\\uFF60])", "g");
+  async function tessRecognizeVert(canvas, psm, onStatus) {
+    const w = await getVertWorker(onStatus);
+    await w.setParameters({ tessedit_pageseg_mode: String(psm), preserve_interword_spaces: "1" });
+    if (onStatus) onStatus("縦書きを認識中…", 0.5);
+    tessProgressCb = (p) => { if (onStatus) onStatus("縦書きを認識中…", 0.5 + 0.45 * p); };
+    try {
+      const { data } = await w.recognize(canvas);
+      const text = (data.text || "").split("\n").map((l) => l.replace(VERT_CJK_SPACE_RE, "$1").trim()).join("\n");
+      return { text, score: typeof data.confidence === "number" ? data.confidence / 100 : null };
+    } finally { tessProgressCb = null; }
+  }
+
   const ZXING_URL = "https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js";
   let zxingScriptPromise = null;
   function loadZXing() {
@@ -1517,7 +1603,7 @@ details.acc .hint{ margin-top:0; }
 
       // ---- capture state ----
       const ocrMode = ref((() => {
-        try { return localStorage.getItem(LANG_MODE_KEY) === "jpn" ? "jpn" : "eng"; }
+        try { const v = localStorage.getItem(LANG_MODE_KEY); return v === "jpn" || v === "vert" ? v : "eng"; }
         catch (e) { return "eng"; }
       })());
       function setOcrMode(mode) {
@@ -1657,6 +1743,21 @@ details.acc .hint{ margin-top:0; }
         try {
           releaseOtherRec(mode); // bound memory: drop the inactive mode's rec model
           let result;
+          if (mode === "vert") {
+            // 縦書き: Tesseract jpn_vert. No auto-deskew (it is tuned for
+            // horizontal lines); quad mode still un-warps the perspective.
+            const src = !useCrop ? currentBitmap
+              : (cropMode.value === "quad" && quadCorners.value)
+                ? warpQuad(currentBitmap, quadCorners.value)
+                : cropFromBitmap(currentBitmap, cropRect.value);
+            result = await tessRecognizeVert(prepVertCanvas(src, useCrop), useCrop ? 5 : 3, setStatus);
+            engineUsed.value = VERT_LABEL;
+            ocrConf.value = result.score != null ? Math.round(result.score * 100) : null;
+            await applyWordFilterAndFinish(cleanText(result.text));
+            stage.value = "result";
+            return;
+          }
+          releaseVertWorker();   // leaving 縦書き: free the Tesseract worker
           if (useCrop) {
             // Crop source: quad mode homography-warps to an upright rectangle
             // (perspective already corrected); rect mode auto-deskews the crop.
@@ -2047,7 +2148,8 @@ details.acc .hint{ margin-top:0; }
             h("div", { class: "cropctl" }, [
               h("div", { class: "segctl" }, [
                 h("button", { class: ocrMode.value === "eng" ? "on" : "", onClick: () => setOcrMode("eng") }, "英数字"),
-                h("button", { class: ocrMode.value === "jpn" ? "on" : "", onClick: () => setOcrMode("jpn") }, "日本語")
+                h("button", { class: ocrMode.value === "jpn" ? "on" : "", onClick: () => setOcrMode("jpn") }, "日本語"),
+                h("button", { class: ocrMode.value === "vert" ? "on" : "", onClick: () => setOcrMode("vert") }, "縦書き")
               ]),
               h("div", { class: "segctl" }, [
                 h("button", { class: isQuad ? "" : "on", onClick: () => setCropMode("rect") }, "矩形"),
@@ -2146,7 +2248,7 @@ details.acc .hint{ margin-top:0; }
             h("button", { class: "btn sec", onClick: pasteFromClipboard }, "クリップボードから貼り付け"),
             h("details", { class: "acc" }, [
               h("summary", {}, "モードと撮影のコツ"),
-              h("div", { class: "hint" }, "読み取りは撮影後の画面で「英数字」か「日本語」を選べます。英数字は型番・製造番号向け（PP-OCRv4）、日本語は住所・品名など和文向け（PP-OCRv3 japan。住所の 1-2-3 など半角数字もそのまま）。初回のみモデル（合計 約22MB）をダウンロードします。ラベルは大きく明るく撮影し、読みたい行だけを枠で囲むと精度が上がります。斜めなら台形補正で四隅を合わせます（傾きは自動補正）。画像をコピーして Ctrl/Cmd+V でも貼り付けできます。")
+              h("div", { class: "hint" }, "読み取りは撮影後の画面で「英数字」「日本語」「縦書き」を選べます。英数字は型番・製造番号向け（PP-OCRv4）、日本語は住所・品名など和文向け（PP-OCRv3 japan。住所の 1-2-3 など半角数字もそのまま）、縦書きは縦組みの和文向け（Tesseract jpn_vert。列は右→左の順に1行ずつ出力）。初回のみモデル（英数字・日本語は合計 約22MB、縦書きは 約6MB）をダウンロードします。ラベルは大きく明るく撮影し、読みたい行だけを枠で囲むと精度が上がります。斜めなら台形補正で四隅を合わせます（傾きは自動補正）。画像をコピーして Ctrl/Cmd+V でも貼り付けできます。")
             ])
           ])
         ]);

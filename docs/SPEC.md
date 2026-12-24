@@ -18,7 +18,7 @@
 
 - **撮影 → 認識モーダル**（`ocrOrigin='capture'`）: 撮影／画像選択／貼り付けで画像を得ると必ずモーダルを開く。キャンセル（やり直す／破棄／✕）で画像を破棄して撮影へ戻り、**保存すると新規レコード**を登録。
 - **一覧 → 再認識**（`ocrOrigin='list'`, `ocrTargetRec` に対象を保持）: 記録の「再読み取り」でモーダルを開く。キャンセルで一覧へ戻る。**上書き保存すると対象レコードを更新**（`id` / `createdAt` / `dateKey` / 元画像は保持し `text` のみ差し替え）＝カレンダーに新規エントリを増やさない。保存後はその記録の日ビューへ着地。
-- **認識モードの選択**（英数字／日本語）は撮影前ではなくモーダル内（切り抜き画面）に置く。読み取り直前に選べ、同じ画像の読み比べが容易。選択は `localStorage`（`label_ocr_lang_mode`）に保持。
+- **認識モードの選択**（英数字／日本語／縦書き）は撮影前ではなくモーダル内（切り抜き画面）に置く。読み取り直前に選べ、同じ画像の読み比べが容易。選択は `localStorage`（`label_ocr_lang_mode`）に保持。
 - **ボタン配置**: **キャンセルは必ず行の左端**。切り抜き画面は横1列 **キャンセル / 指定範囲読取 / 全体読取**（読取アクションは有色。指定範囲読取＝実線 accent、全体読取＝accent 枠線 `.btn.line`）。結果画面は、撮影の新規は横1列 **キャンセル / 再読取 / 保存する**、一覧からの再認識は2段（上段 **キャンセル / 再読取**、下段 **上書き保存 / 新規保存**）。`saveRecord(asNew)` の `asNew=true` が「新規保存」（元を上書きせず新規レコード追加）。
 - **タブとナビ**: メインタブは **撮影** と **カレンダー**（`view: 'capture' | 'list'`。以前の「一覧」を改称。タブ自体がカレンダーへ戻るので画面内の戻るボタンは廃止）。月・日の移動はナビゲーション機能なので主要ボタンではなく小さなリンク調（`.navrow .navbtn`）にする。
 - **一覧の表示モード**（`listView: 'calendar' | 'month' | 'day'`）: リスト上部に常設の切替 ［カレンダー／月単位／日単位］（`viewToggle`, `.segctl.full`）で3モードを相互遷移（`setListMode`）。
@@ -46,8 +46,11 @@
 | 英数字(型番向け) × 全体 | PaddleOCR PP-OCRv4（DBNet 文字検出 → 認識） |
 | 日本語+英数字 × 範囲指定 | PaddleOCR PP-OCRv3 japan（認識モデル、rec のみ） |
 | 日本語+英数字 × 全体 | PaddleOCR（DBNet 文字検出 → PP-OCRv3 japan 認識） |
+| 縦書き × 範囲指定 | Tesseract.js 5.1.1（`jpn_vert`、PSM 5＝縦書き1ブロック） |
+| 縦書き × 全体 | Tesseract.js 5.1.1（`jpn_vert`、PSM 3＝自動レイアウト） |
 | QR・バーコード | ZXing（`@zxing/library`、純JS。画像全体から1つデコード） |
 
+- **縦書きモード**は PaddleOCR（横書き専用の認識モデル）ではなく Tesseract.js を使う。`jpn_vert`（縦書き専用 LSTM、best_int 約2.0MB gz）を `models/jpn_vert.traineddata.gz` に自己ホストし、`langPath` はページ基準で解決（Pages のサブパス対応）。Tesseract.js 本体・ワーカー・WASM コアは jsdelivr から初回のみ遅延ロード（`<script>`→blob ワーカー→`importScripts`。既存の `script-src cdn.jsdelivr.net` / `worker-src blob:` / `'wasm-unsafe-eval'` / `connect-src 'self'` の範囲内で、CSP 追加なし）。合成した縦書き（IPAゴシック）で PSM を比較し、PSM 5/3 は全列を右→左で正読、PSM 6 は崩壊したため、範囲指定は PSM 5、全体は PSM 3。範囲指定は長辺約800pxまで最大2倍に拡大（3倍では「電」→「雷」の誤読が出たため上限を設定）、全体は長辺2400pxに縮小。自動傾き補正は横書き前提のため縦書きでは行わない（台形補正は有効）。CJK 間の空白は除去。単語フィルタは日本語と同じ扱い。モード離脱時にワーカーを `terminate`、縦書き中は PaddleOCR の認識セッションを解放（メモリ対策）。
 - **QR・バーコード読取**は文字認識とは別経路。切り抜き画面の下段ボタンで、画像全体を最長1600pxへ縮小したキャンバスから輝度を作り（`RGBLuminanceSource`→`HybridBinarizer`→`BinaryBitmap`）、`MultiFormatReader`（`TRY_HARDER`・formats 無指定＝QR＋全1D＋Data Matrix/Aztec/PDF417）で1つデコードする。※ZXing の `BrowserMultiFormatReader.decode(canvas)` は `<canvas>` を `naturalWidth` で測って 0 になるため、低レベルの輝度ソースを直接構築して回避している。結果は認識テキストと同じ扱い（保存・編集可。コードでは単語フィルタ非表示）。ZXing は純JS（WASM 不使用）で、初回利用時のみ jsdelivr から `<script>` で遅延ロード（既存の `script-src cdn.jsdelivr.net` で許可済み。新たな CSP ディレクティブ不要）。
 - **範囲指定（切り抜き）経路**は「人間の範囲指定＝文字検出」とみなし、検出モデル（DBNet）を省いて認識モデルのみを実行。範囲内が複数行なら水平射影プロファイルで行分割して1行ずつ認識。
 - **「全体を読み取る」経路**は、まず DBNet で各テキスト行の枠を求め、各枠を切り出して同じ認識パイプラインへ通し、読み順（上→下、行内は左→右）に連結。検出0件のときは画像全体を1つの切り抜きとして扱うフォールバックあり。
@@ -192,6 +195,8 @@ node tools/update_csp_hash.mjs
 | PP-OCRv3 japan 認識モデル（自己ホスト） | PaddleOCR（Apache-2.0） | `models/japan_rec.onnx`（10,093,083 bytes ≈ 10.0MB）。出所: npm `multilingual-purejs-ocr@1.0.1` の `japan_PP-OCRv3_rec_infer.onnx`（md5 `defd7772…`） |
 | japan 辞書（自己ホスト） | PaddleOCR（Apache-2.0） | `models/japan_dict.txt`（4,399字、17,332 bytes）。出所: `raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/dict/japan_dict.txt` |
 | word-list（単語フィルタ辞書、遅延ロード） | 4.1.0 | `https://cdn.jsdelivr.net/npm/word-list@4.1.0/words.txt`（274,136語、生 約2.68MB / gzip 約697KB） |
+| tesseract.js（縦書き、遅延ロード） | 5.1.1 | `https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js`（＋`worker.min.js`）、コア `tesseract.js-core@5.1.1`（`tesseract-core-simd-lstm.wasm.js` 約3.8MB） |
+| jpn_vert 縦書きモデル（自己ホスト） | @tesseract.js-data/jpn_vert 1.0.0（4.0.0_best_int） | `models/jpn_vert.traineddata.gz`（2,022,755 bytes） |
 | @zxing/library（QR・バーコード、純JS・UMD global `ZXing`、遅延ロード） | 0.21.3 | `https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js`（約336KB） |
 
 - Vue はランタイム限定ビルド（テンプレートコンパイラ＝`new Function` は CSP 抵触のため不使用）。UI は `h()` の render 関数のみ。
@@ -217,6 +222,7 @@ Playwright + Chromium（プリインストール）で以下を確認する。**
 9. **単語レベル分割**: 広い間隔の `MADE     IN     JAPAN` 行を含む画像で、同じ出力行に `MADE` と `JAPAN` が含まれる（`IN` は認識揺れで欠けても許容）。
 10. **バーコード隣接数字**: 縦縞40本のバーコード風ブロック直下の EAN 風 `4 901234 567894` で、`901234` / `567894` / 単独 `4`（EAN例外）が含まれ、ガーベジ数≤2（縞からトークンが残らない）。
 11. **QR・バーコード（ZXing）**: ページ内で QR（ZXing writer）と EAN-13（95モジュールを手描画。ZXing の writer は QR のみ対応のため）を生成して注入し、「QR・バーコード読取」で `HELLO-OCR-12345` / `4901234567894` が復号され、エンジン表示が `ZXing (QRコード)` / `ZXing (EAN-13)`、CSP 違反ゼロ。
+12. **縦書き（Tesseract jpn_vert）**: IPAゴシックで右→左の列に描いた縦書き画像を「縦書き」モードで読み、全体読取（3列）・指定範囲読取（既定の枠内の2列）とも、全列が**右→左の順に別行**で出ること、エンジン表示が `jpn_vert`、CSP 違反ゼロ、traineddata を jsdelivr から取得しない（自己ホスト）。SE2 幅で切り抜き画面の5ボタン（英数字/日本語/縦書き＋矩形/台形補正）が1行に収まること。
 
 > 補足: サンドボックスの通信ポリシーで `cdn.jsdelivr.net` が遮断されるため、検証時のみ jsdelivr へのリクエストを傍受し、`registry.npmjs.org` から取得した同一バージョンの npm パッケージ（`tools/.cdncache/`、Git 追跡対象外）で応答する。実ブラウザは jsdelivr から直接取得し、アプリ自体は改変しない。Chromium の実行ファイルは `chromium-<バージョン>/chrome-linux{,64}/chrome` を自動解決（イメージ更新で版・レイアウトが変わるため）。
 
